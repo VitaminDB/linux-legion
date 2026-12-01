@@ -1,5 +1,9 @@
 # linux-legion
 
+[![AUR](https://img.shields.io/aur/version/linux-legion)](https://aur.archlinux.org/packages/linux-legion)
+[![Release](https://img.shields.io/github/v/release/VitaminDB/linux-legion)](https://github.com/VitaminDB/linux-legion/releases)
+[![Support via Stripe](https://img.shields.io/badge/support-Stripe-635BFF?logo=stripe&logoColor=white)](https://buy.stripe.com/fZu6oJaecban4FKcvT33W00)
+[![Donate via PayPal](https://img.shields.io/badge/donate-PayPal-00457C?logo=paypal&logoColor=white)](https://paypal.me/vitamindbnfkz)
 
 A Linux control center for **Lenovo Legion** laptops — what Lenovo Vantage / Legion Space does on
 Windows: power modes, CPU power limits, fans, per-key **Spectrum RGB** lighting, battery charging
