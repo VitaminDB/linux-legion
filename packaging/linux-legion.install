@@ -1,4 +1,5 @@
 post_install() {
+    chmod 0440 /etc/sudoers.d/linux-legion 2>/dev/null || true
     udevadm control --reload-rules 2>/dev/null
     udevadm trigger 2>/dev/null
     echo ">> Settings are writable for the 'wheel' group. Add yourself if needed: sudo usermod -aG wheel \$USER"

@@ -40,6 +40,7 @@
 
 use crate::hw::cpufreq;
 use crate::hw::fans::{self, Fan};
+use crate::hw::nvidia::{self, GpuUvConfig};
 use crate::hw::power::{self, PowerMode};
 use crate::hw::rapl::{self, Limits};
 use crate::hw::sensors::{Gpu, Sampler};
@@ -82,6 +83,8 @@ pub enum Flag {
     Rapl,
     /// EPP по режиму.
     Epp,
+    /// Андервольт видеокарты NVIDIA (NVML V/F offset + потолок частоты).
+    GpuUv,
 }
 
 impl Flag {
@@ -90,6 +93,7 @@ impl Flag {
             Flag::FanCurve => "fan.curve",
             Flag::Rapl => "cpu.rapl",
             Flag::Epp => "cpu.epp",
+            Flag::GpuUv => "gpu.uv",
         }
     }
 }
@@ -143,6 +147,9 @@ pub struct Saved {
     pub fan_curve: bool,
     pub rapl: bool,
     pub epp: bool,
+    /// Андервольт видеокарты NVIDIA: переключатель и параметры.
+    pub gpu_uv_on: bool,
+    pub gpu_uv: GpuUvConfig,
     /// Свои PL1/PL2 для режимов (поверх `PowerMode::cpu_limits`).
     pub rapl_modes: BTreeMap<String, Limits>,
     /// Свои профили по порядку создания.
@@ -159,6 +166,8 @@ impl Default for Saved {
             fan_curve: false,
             rapl: true,
             epp: false,
+            gpu_uv_on: false,
+            gpu_uv: GpuUvConfig::default(),
             rapl_modes: BTreeMap::new(),
             profiles: Vec::new(),
             active: None,
@@ -196,6 +205,20 @@ impl Saved {
                 flag(&mut s.rapl);
             } else if k == Flag::Epp.key() {
                 flag(&mut s.epp);
+            } else if k == Flag::GpuUv.key() {
+                flag(&mut s.gpu_uv_on);
+            } else if k == "gpu.uv.core" {
+                if let Ok(v) = v.parse() {
+                    s.gpu_uv.core_offset = v;
+                }
+            } else if k == "gpu.uv.mem" {
+                if let Ok(v) = v.parse() {
+                    s.gpu_uv.mem_offset = v;
+                }
+            } else if k == "gpu.uv.max_clock" {
+                if let Ok(v) = v.parse() {
+                    s.gpu_uv.max_clock = v;
+                }
             } else if let Some(i) = k.strip_prefix("fan.") {
                 if let (Ok(i), Ok(v)) = (i.parse(), v.parse()) {
                     s.fans.insert(i, v);
@@ -299,6 +322,10 @@ impl Saved {
         out.push_str(&format!("{}={}\n", Flag::FanCurve.key(), self.fan_curve as u8));
         out.push_str(&format!("{}={}\n", Flag::Rapl.key(), self.rapl as u8));
         out.push_str(&format!("{}={}\n", Flag::Epp.key(), self.epp as u8));
+        out.push_str(&format!("{}={}\n", Flag::GpuUv.key(), self.gpu_uv_on as u8));
+        out.push_str(&format!("gpu.uv.core={}\n", self.gpu_uv.core_offset));
+        out.push_str(&format!("gpu.uv.mem={}\n", self.gpu_uv.mem_offset));
+        out.push_str(&format!("gpu.uv.max_clock={}\n", self.gpu_uv.max_clock));
         for (m, l) in &self.rapl_modes {
             out.push_str(&format!("rapl.{m}={}/{}\n", l.pl1, l.pl2));
         }
@@ -416,7 +443,14 @@ pub fn remember_flag(flag: Flag, on: bool) {
         Flag::FanCurve => s.fan_curve = on,
         Flag::Rapl => s.rapl = on,
         Flag::Epp => s.epp = on,
+        Flag::GpuUv => s.gpu_uv_on = on,
     }
+    let _ = store(&s);
+}
+
+pub fn remember_gpu_uv(cfg: GpuUvConfig) {
+    let mut s = load();
+    s.gpu_uv = cfg;
     let _ = store(&s);
 }
 
@@ -523,12 +557,21 @@ fn apply_tcc(want: Option<u32>) -> Result<Option<String>, String> {
     }
 }
 
+/// Применить или сбросить андервольт NVIDIA по сохранённым настройкам.
+/// При `force = false` пишет только при отличии (не дёргает `sudo` впустую).
+pub fn apply_gpu_uv(force: bool) -> Result<Vec<String>, String> {
+    let saved = load();
+    let cfg = saved.gpu_uv_on.then_some(saved.gpu_uv);
+    nvidia::apply(cfg, force)
+}
+
 /// `--apply`: всё разом.
 pub fn apply() -> Result<Vec<String>, String> {
     let mut done = apply_custom()?;
     if let Some(mode) = power::read_state().mode {
         done.extend(apply_cpu(mode)?);
     }
+    done.extend(apply_gpu_uv(false)?);
     Ok(done)
 }
 
@@ -684,6 +727,7 @@ pub fn daemon() -> ! {
     if let Some(m) = mode {
         report("старт", apply_cpu(m));
     }
+    report("старт", apply_gpu_uv(false));
     let mut curve = FanCurve::default();
     let mut last_sleep = sleep_offset();
     let mut next_cpu = Instant::now() + CPU_PERIOD;
@@ -698,9 +742,13 @@ pub fn daemon() -> ! {
             if fresh.fan_curve && !saved.fan_curve {
                 curve = FanCurve::default();
             }
+            let uv_changed = fresh.gpu_uv_on != saved.gpu_uv_on || fresh.gpu_uv != saved.gpu_uv;
             saved = fresh;
             if let Some(m) = mode {
                 report("настройки", apply_cpu(m));
+            }
+            if uv_changed {
+                report("настройки", apply_gpu_uv(true));
             }
         }
         let now_mode = power::read_state().mode;
@@ -708,10 +756,13 @@ pub fn daemon() -> ! {
         if slept > last_sleep + Duration::from_secs(1) {
             // После сна EC сбрасывает обороты не сразу — чуть подождать.
             std::thread::sleep(Duration::from_secs(2));
+            // nvidia-powerd после сна теряет управление мощностью карты — она остаётся в P4
+            report("после сна", nvidia::restart_powerd());
             report("после сна", apply_custom());
             if let Some(m) = now_mode {
                 report("после сна", apply_cpu(m));
             }
+            report("после сна", apply_gpu_uv(true));
             curve.last.clear();
         } else if now_mode != mode {
             if now_mode == Some(PowerMode::Custom) {
@@ -737,6 +788,11 @@ pub fn daemon() -> ! {
             next_cpu = now + CPU_PERIOD;
             if let Some(m) = mode {
                 report("лимиты", apply_cpu(m));
+            }
+            // Восстанавливает андервольт NVIDIA после выхода карты из сна D3cold
+            // (если значения уже стоят — sudo не вызывается).
+            if saved.gpu_uv_on {
+                report("gpu", apply_gpu_uv(false));
             }
         }
         if saved.fan_curve && now >= next_fan {
@@ -796,10 +852,14 @@ mod tests {
         s.fans.insert(4, 0);
         s.fan_curve = true;
         s.epp = true;
+        s.gpu_uv_on = true;
+        s.gpu_uv = GpuUvConfig { core_offset: 225, mem_offset: 1200, max_clock: 2460 };
         s.rapl_modes.insert("performance".into(), Limits { pl1: 150, pl2: 190 });
         let text = s.render();
         assert!(text.contains("tunable.ppt_pl1_spl=95"));
         assert!(text.contains("rapl.performance=150/190"));
+        assert!(text.contains("gpu.uv=1"));
+        assert!(text.contains("gpu.uv.core=225"));
         assert_eq!(Saved::parse(&text), s);
         // мусор и комментарии игнорируются, значения по умолчанию
         let p = Saved::parse("# x\nfoo\nfan.x=1\ntunable.a=oops\nfan.2 = 2500 # comment\nrapl.nope=1/2\n");

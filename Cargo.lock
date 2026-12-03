@@ -1656,7 +1656,7 @@ dependencies = [
 [[package]]
 name = "mss-lang"
 version = "0.1.0"
-source = "git+https://github.com/VitaminDB/syngui.git?branch=master#d6f6a60d2feeffdc522da9443bdab7f040d973c1"
+source = "git+https://github.com/VitaminDB/syngui.git?branch=master#31aabacb6eb3f8e49e5252bfe98e9004bdce9aa2"
 
 [[package]]
 name = "muda"
@@ -2801,7 +2801,7 @@ dependencies = [
 [[package]]
 name = "syngui"
 version = "0.1.0"
-source = "git+https://github.com/VitaminDB/syngui.git?branch=master#d6f6a60d2feeffdc522da9443bdab7f040d973c1"
+source = "git+https://github.com/VitaminDB/syngui.git?branch=master#31aabacb6eb3f8e49e5252bfe98e9004bdce9aa2"
 dependencies = [
  "android-activity",
  "android_logger",

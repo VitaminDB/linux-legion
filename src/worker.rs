@@ -7,6 +7,7 @@ use crate::hw::battery::{self, Battery, ChargeType};
 use crate::hw::cpufreq::{self, Epp};
 use crate::hw::device::{self, SystemInfo, Toggle, Toggles};
 use crate::hw::fans::{self, Fan};
+use crate::hw::nvidia::{self, GpuUvConfig, GpuUvState};
 use crate::hw::power::{self, PowerMode, PowerState, Tunable};
 use crate::hw::rapl::{self, Rapl};
 use crate::hw::sensors::{Gpu, Sampler, Sensors};
@@ -59,6 +60,8 @@ pub enum Job {
     DeleteProfile(u32),
     /// Копия встроенного режима или своего профиля — новый профиль, сразу активный.
     CloneProfile(CloneFrom),
+    /// Сохранить параметры андервольта NVIDIA (и применить, если переключатель включён).
+    SetGpuUv(GpuUvConfig),
 }
 
 /// Откуда клонировать профиль.
@@ -130,6 +133,7 @@ pub struct Sink {
     /// Служба автоприменения и сохранённые значения режима «Свой».
     pub autoapply: RwSignal<(ServiceState, Saved)>,
     pub cpu: RwSignal<CpuState>,
+    pub gpu_uv: RwSignal<GpuUvState>,
 }
 
 pub fn spawn(sink: Sink, simulate: bool, page: Arc<AtomicU8>, rx: Receiver<Job>) {
@@ -185,7 +189,9 @@ impl Worker {
                     next_gpu = now + if on_ac { GPU_POLL_AC } else { GPU_POLL_BATTERY };
                 }
                 let mut s = self.sampler.read(gpu);
-                if !gpu {
+                if gpu {
+                    self.sink.gpu_uv.set(nvidia::read());
+                } else {
                     // Сохраняем прошлое состояние видеокарты до следующего опроса.
                     s.gpu = self.last_gpu.clone();
                 }
@@ -371,9 +377,13 @@ impl Worker {
                     Flag::FanCurve => t!("Программное авто вентиляторов"),
                     Flag::Rapl => t!("Лимиты CPU по режиму"),
                     Flag::Epp => t!("EPP по режиму"),
+                    Flag::GpuUv => t!("Андервольт NVIDIA"),
                 };
                 let mut r = Ok(());
-                if let Some(m) = power::read_state().mode {
+                if flag == Flag::GpuUv {
+                    r = autoapply::apply_gpu_uv(true).map(|_| ());
+                    self.sink.gpu_uv.set(nvidia::read());
+                } else if let Some(m) = power::read_state().mode {
                     if matches!(flag, Flag::Rapl | Flag::Epp) {
                         r = autoapply::apply_cpu(m).map(|_| ());
                     }
@@ -388,6 +398,18 @@ impl Worker {
                 }
                 self.refresh_autoapply();
                 self.refresh_sysfs();
+            }
+            Job::SetGpuUv(cfg) => {
+                autoapply::remember_gpu_uv(cfg);
+                let enabled = autoapply::load().gpu_uv_on;
+                let r = if enabled { autoapply::apply_gpu_uv(true).map(|_| ()) } else { Ok(()) };
+                self.sink.gpu_uv.set(nvidia::read());
+                self.refresh_autoapply();
+                match r {
+                    Ok(()) if enabled => self.notify(NoticeKind::Success, t!("Андервольт NVIDIA применён")),
+                    Ok(()) => self.notify(NoticeKind::Success, t!("Настройки андервольта сохранены")),
+                    Err(e) => self.notify(NoticeKind::Error, t!("Андервольт NVIDIA: {e}", e = e)),
+                }
             }
         }
     }

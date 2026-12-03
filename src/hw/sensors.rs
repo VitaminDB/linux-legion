@@ -134,6 +134,14 @@ fn nvidia_pci() -> Option<PathBuf> {
     })
 }
 
+/// Есть ли дискретная видеокарта NVIDIA и спит ли она в D3cold.
+pub fn nvidia_status() -> (bool, bool) {
+    match nvidia_pci() {
+        None => (false, false),
+        Some(pci) => (true, sysfs::read(&pci.join("power/runtime_status")).as_deref() == Some("suspended")),
+    }
+}
+
 /// Название видеокарты — из /proc драйвера, не трогая саму карту.
 pub fn gpu_name() -> Option<String> {
     let dir = std::fs::read_dir("/proc/driver/nvidia/gpus").ok()?.flatten().next()?.path();

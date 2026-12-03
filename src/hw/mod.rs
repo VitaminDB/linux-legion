@@ -4,6 +4,7 @@ pub mod battery;
 pub mod cpufreq;
 pub mod device;
 pub mod fans;
+pub mod nvidia;
 pub mod power;
 pub mod rapl;
 pub mod sensors;

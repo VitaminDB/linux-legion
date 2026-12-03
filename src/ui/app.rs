@@ -4,6 +4,7 @@ use super::{icons, pages, widgets};
 use crate::autoapply::Profile;
 use crate::hw::battery::Battery;
 use crate::hw::device::{SystemInfo, Toggles};
+use crate::hw::nvidia::GpuUvConfig;
 use crate::hw::power::{PowerMode, PowerState};
 use crate::hw::sensors::Sensors;
 use crate::spectrum::protocol::Effect;
@@ -37,6 +38,8 @@ pub struct AppCtx {
     /// Действующий свой профиль, как он сохранён, и его черновик.
     pub prof_orig: RwSignal<Option<Profile>>,
     pub prof_edit: RwSignal<Option<Profile>>,
+    /// Черновик настроек андервольта NVIDIA (`None` — совпадает с сохранённым).
+    pub gpu_uv_edit: RwSignal<Option<GpuUvConfig>>,
     /// Закрытие окна прячет его в трей.
     pub tray: RwSignal<bool>,
     /// Редактируемые слои активного профиля подсветки.
@@ -70,12 +73,14 @@ impl AppCtx {
                 notice: use_signal(None),
                 autoapply: use_signal(Default::default()),
                 cpu: use_signal(Default::default()),
+                gpu_uv: use_signal(Default::default()),
             },
             page: use_signal(0usize),
             tun_edit: use_signal(BTreeMap::new()),
             fan_edit: use_signal(BTreeMap::new()),
             prof_orig: use_signal(None),
             prof_edit: use_signal(None),
+            gpu_uv_edit: use_signal(None),
             tray: use_signal(crate::settings::tray()),
             rgb_edit: use_signal(Vec::new()),
             rgb_layer: use_signal(None),
@@ -157,6 +162,16 @@ impl AppCtx {
             f(&mut p);
             self.prof_edit.set(Some(p));
         }
+    }
+
+    pub fn edit_gpu_uv(&self, f: impl FnOnce(&mut GpuUvConfig)) {
+        let mut cfg = self
+            .gpu_uv_edit
+            .get_untracked()
+            .unwrap_or_else(|| self.sink.autoapply.get_untracked().1.gpu_uv);
+        f(&mut cfg);
+        let saved = self.sink.autoapply.get_untracked().1.gpu_uv;
+        self.gpu_uv_edit.set((cfg != saved).then_some(cfg));
     }
 
     pub fn power_mode(&self) -> Option<PowerMode> {

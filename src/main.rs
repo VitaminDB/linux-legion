@@ -33,10 +33,39 @@ const ICON: &[u8] = include_bytes!("../assets/icon/linux-legion-256.png");
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = args.iter().position(|a| a == "--gpu-uv") {
+        match hw::nvidia::run_cli(&args[pos + 1..]) {
+            Ok(done) => {
+                if !done.is_empty() {
+                    println!("{}", done.join(", "));
+                }
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--gpu-powerd") {
+        match hw::nvidia::run_powerd_cli(&args[pos + 1..]) {
+            Ok(done) => {
+                if !done.is_empty() {
+                    println!("{}", done.join(", "));
+                }
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     let simulate = args.iter().any(|a| a == "--simulate");
     let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     if simulate {
         let root = hw::sim::install();
+        hw::nvidia::set_simulated(true);
         autoapply::set_dir(root.join("config"));
     }
     i18n::init();

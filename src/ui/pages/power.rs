@@ -2,6 +2,7 @@
 
 use super::home::mode_icon;
 use crate::autoapply::{Flag, Profile};
+use crate::hw::nvidia::GpuUvConfig;
 use crate::hw::power::{PowerMode, Tunable};
 use crate::hw::rapl::Limits;
 use crate::hw::sensors::Gpu;
@@ -34,6 +35,7 @@ pub fn view(ctx: AppCtx) -> impl Widget {
         }))
         .child(modes_card(ctx.clone()))
         .child(profile_editor(ctx.clone()))
+        .child(gpu_undervolt(ctx.clone()))
         .child(custom_notice(ctx.clone()))
         // Имя — для `--scroll-to power-limits` (снимки для README).
         .child(syngui::widgets::Named::new(
@@ -762,6 +764,221 @@ fn autoapply(ctx: AppCtx) -> impl Widget {
                 }
                 col = col.child(Text::new(t!("Сохранённые значения")).class("field-label")).child(list);
             }
+            Box::new(col)
+        }),
+    )
+}
+
+/// Андервольт видеокарты NVIDIA (кривая V/F, потолок частоты ядра и сдвиг VRAM через NVML).
+fn gpu_undervolt(ctx: AppCtx) -> impl Widget {
+    let (c_reset, c_apply) = (ctx.clone(), ctx.clone());
+    let actions = move || {
+        let uv = c_apply.sink.gpu_uv.get();
+        let (_, saved) = c_apply.sink.autoapply.get();
+        let edit = c_apply.gpu_uv_edit.get();
+        let dirty = edit.is_some_and(|e| e != saved.gpu_uv);
+        let (cr, ca) = (c_reset.clone(), c_apply.clone());
+        Row::new()
+            .gap(8.0)
+            .child(
+                Button::new(t!("По умолчанию"))
+                    .icon(icons::RESTART)
+                    .disabled(!uv.available)
+                    .on_click(move || {
+                        let def = GpuUvConfig::default();
+                        let cur = cr.sink.autoapply.get_untracked().1.gpu_uv;
+                        cr.gpu_uv_edit.set((def != cur).then_some(def));
+                    })
+                    .class("btn-ghost"),
+            )
+            .child(
+                Button::new(t!("Применить"))
+                    .icon(icons::CHECK)
+                    .disabled(!uv.available || !uv.can_apply || !dirty)
+                    .on_click(move || {
+                        if let Some(cfg) = ca.gpu_uv_edit.get_untracked() {
+                            ca.gpu_uv_edit.set(None);
+                            ca.send(Job::SetGpuUv(cfg));
+                        }
+                    })
+                    .class("btn-primary"),
+            )
+    };
+    card_with(
+        icons::BOLT,
+        t!("Видеокарта NVIDIA: андервольт"),
+        actions,
+        reactive_box(move || {
+            let uv = ctx.sink.gpu_uv.get();
+            if !uv.available {
+                return Box::new(
+                    Text::new(t!("Видеокарта NVIDIA с поддержкой NVML V/F offset не найдена.")).class("muted"),
+                );
+            }
+            let (svc, saved) = ctx.sink.autoapply.get();
+            let cfg = ctx.gpu_uv_edit.get().unwrap_or(saved.gpu_uv);
+            let (cmin, cmax) = uv.core_range();
+            let (mmin, mmax) = uv.mem_range();
+            let (kmin, kmax) = uv.clock_range();
+
+            let mut col = Column::new().gap(18.0).cross_axis_alignment(CrossAxisAlignment::Stretch);
+
+            let c_tog = ctx.clone();
+            let desc = if !uv.can_apply {
+                t!("Нет прав sudo для настройки NVIDIA — переустановите пакет (/etc/sudoers.d/linux-legion, группа wheel).")
+            } else if uv.sleeping {
+                t!("Видеокарта спит (D3cold) — андервольт применится службой, как только карта проснётся.")
+            } else if saved.gpu_uv_on && !(svc.enabled && svc.active) {
+                t!("Включено, но служба автоприменения не запущена — после перезагрузки или сна настройки сбросятся.")
+            } else {
+                t!("Сдвигает кривую V/F вверх: при том же напряжении частота выше, а при потолке частоты ниже нагрев и троттлинг. \
+                 Выключение сбрасывает смещения и потолок в заводские.")
+            };
+            col = col.child(setting_row(
+                t!("Андервольт NVIDIA (кривая V/F)"),
+                desc,
+                Box::new(
+                    Toggle::new()
+                        .on(saved.gpu_uv_on)
+                        .on_change(move |on| c_tog.send(Job::SetFlag(Flag::GpuUv, on)))
+                        .class(if uv.can_apply { "" } else { "toggle-off" }),
+                ),
+            ));
+
+            // Живое состояние NVML
+            let now_text = if uv.sleeping {
+                t!("видеокарта спит").to_string()
+            } else {
+                let clk = if saved.gpu_uv_on && saved.gpu_uv.max_clock > 0 {
+                    t!("потолок {mhz} МГц", mhz = saved.gpu_uv.max_clock)
+                } else {
+                    t!("без потолка").to_string()
+                };
+                t!(
+                    "ядро {core} МГц · память {mem} МГц · {clk}",
+                    core = format!("{:+}", uv.core_offset),
+                    mem = format!("{:+}", uv.mem_offset),
+                    clk = clk
+                )
+            };
+            col = col.child(kv(t!("Сейчас в NVML"), now_text));
+
+            // 1. Сдвиг кривой ядра (V/F offset)
+            let c1 = ctx.clone();
+            let core_val = if cfg.core_offset != saved.gpu_uv.core_offset {
+                t!("{old} → {new} МГц", old = format!("{:+}", saved.gpu_uv.core_offset), new = format!("{:+}", cfg.core_offset))
+            } else {
+                t!("{v} МГц", v = format!("{:+}", cfg.core_offset))
+            };
+            col = col.child(
+                Column::new()
+                    .gap(8.0)
+                    .cross_axis_alignment(CrossAxisAlignment::Stretch)
+                    .child(labeled(t!("Сдвиг кривой ядра (V/F offset)"), core_val))
+                    .child(
+                        Slider::new()
+                            .value(cfg.core_offset.clamp(cmin, cmax) as f32)
+                            .range(cmin as f32, cmax as f32)
+                            .step(15.0)
+                            .disabled(!uv.can_apply)
+                            .on_change(move |x| {
+                                let v = ((x / 15.0).round() as i32 * 15).clamp(cmin, cmax);
+                                c1.edit_gpu_uv(|g| g.core_offset = v);
+                            })
+                            .class("wide-slider"),
+                    )
+                    .child(
+                        Row::new()
+                            .gap(8.0)
+                            .child(
+                                Text::new(t!(
+                                    "Положительное значение (обычно +150…+250 МГц) — андервольт: меньше напряжение на той же частоте."
+                                ))
+                                .class("row-desc grow"),
+                            )
+                            .child(Text::new(t!("{lo}…+{hi} МГц", lo = cmin, hi = cmax)).class("scale-label")),
+                    ),
+            );
+
+            // 2. Потолок частоты ядра (max clock)
+            let c2_t = ctx.clone();
+            let cap_on = cfg.max_clock > 0;
+            let default_cap = 2400u32.clamp(kmin, kmax);
+            col = col.child(setting_row(
+                t!("Ограничить максимальную частоту ядра"),
+                t!("Обрезает верх кривой V/F, не давая карте заходить в горячие высоковольтные точки (в простое частота снижается как обычно)."),
+                Box::new(
+                    Toggle::new()
+                        .on(cap_on)
+                        .on_change(move |on| c2_t.edit_gpu_uv(|g| g.max_clock = if on { default_cap } else { 0 }))
+                        .class(if uv.can_apply { "" } else { "toggle-off" }),
+                ),
+            ));
+            if cap_on {
+                let c2 = ctx.clone();
+                let clk_v = cfg.max_clock.clamp(kmin, kmax);
+                let clk_text = if cfg.max_clock != saved.gpu_uv.max_clock && saved.gpu_uv.max_clock > 0 {
+                    t!("{old} → {new} МГц", old = saved.gpu_uv.max_clock, new = clk_v)
+                } else {
+                    t!("{v} МГц", v = clk_v)
+                };
+                col = col.child(
+                    Column::new()
+                        .gap(8.0)
+                        .cross_axis_alignment(CrossAxisAlignment::Stretch)
+                        .child(labeled(t!("Потолок частоты ядра"), clk_text))
+                        .child(
+                            Slider::new()
+                                .value(clk_v as f32)
+                                .range(kmin as f32, kmax as f32)
+                                .step(30.0)
+                                .disabled(!uv.can_apply)
+                                .on_change(move |x| {
+                                    let v = ((x / 30.0).round() as u32 * 30).clamp(kmin, kmax);
+                                    c2.edit_gpu_uv(|g| g.max_clock = v);
+                                })
+                                .class("wide-slider"),
+                        )
+                        .child(
+                            Row::new()
+                                .child(DecoratedBox::new().class("grow"))
+                                .child(Text::new(t!("{lo}–{hi} МГц", lo = kmin, hi = kmax)).class("scale-label")),
+                        ),
+                );
+            }
+
+            // 3. Сдвиг частоты памяти (VRAM)
+            let c3 = ctx.clone();
+            let mem_val = if cfg.mem_offset != saved.gpu_uv.mem_offset {
+                t!("{old} → {new} МГц", old = format!("{:+}", saved.gpu_uv.mem_offset), new = format!("{:+}", cfg.mem_offset))
+            } else {
+                t!("{v} МГц", v = format!("{:+}", cfg.mem_offset))
+            };
+            col = col.child(
+                Column::new()
+                    .gap(8.0)
+                    .cross_axis_alignment(CrossAxisAlignment::Stretch)
+                    .child(labeled(t!("Сдвиг частоты памяти (VRAM)"), mem_val))
+                    .child(
+                        Slider::new()
+                            .value(cfg.mem_offset.clamp(mmin, mmax) as f32)
+                            .range(mmin as f32, mmax as f32)
+                            .step(50.0)
+                            .disabled(!uv.can_apply)
+                            .on_change(move |x| {
+                                let v = ((x / 50.0).round() as i32 * 50).clamp(mmin, mmax);
+                                c3.edit_gpu_uv(|g| g.mem_offset = v);
+                            })
+                            .class("wide-slider"),
+                    )
+                    .child(
+                        Row::new()
+                            .gap(8.0)
+                            .child(Text::new(t!("Ускоряет память практически без роста нагрева (+1000 МГц ≈ +2000 MT/s для GDDR7).")).class("row-desc grow"))
+                            .child(Text::new(t!("{lo}…+{hi} МГц", lo = mmin, hi = mmax)).class("scale-label")),
+                    ),
+            );
+
             Box::new(col)
         }),
     )

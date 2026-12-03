@@ -1,0 +1,4 @@
+# linux-legion: NVIDIA GPU undervolt (NVML V/F offset & max clock) and nvidia-powerd restart after resume without password for wheel.
+%wheel ALL=(root) NOPASSWD: /usr/bin/linux-legion --gpu-uv off
+%wheel ALL=(root) NOPASSWD: /usr/bin/linux-legion --gpu-uv set *
+%wheel ALL=(root) NOPASSWD: /usr/bin/linux-legion --gpu-powerd restart
